@@ -1,0 +1,20 @@
+name: Send Dayline reminders
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Process due reminders
+        env:
+          DAYLINE_URL: ${{ secrets.DAYLINE_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          test -n "$DAYLINE_URL" || { echo "Set the DAYLINE_URL repository secret."; exit 1; }
+          test -n "$CRON_SECRET" || { echo "Set the CRON_SECRET repository secret."; exit 1; }
+          curl --fail-with-body --silent --show-error -X POST "$DAYLINE_URL/api/reminders-run" \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            -H "Content-Type: application/json" \
+            -d '{}'

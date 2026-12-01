@@ -1,48 +1,31 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
-import { body, cronRequest, env, json, protectedRequest, recentMessages, redis, sendTelegram } from './_lib.js';
+import { body, json, protectedRequest, redis } from './_lib.js';
+import { googleEvents } from './_google.js';
 
-async function buildDigest() {
-  if (!env('GEMINI_API_KEY')) throw new Error('Gemini is not configured. Set GEMINI_API_KEY.');
-  const messages = await recentMessages();
-  let events = [];
-  try {
-    const raw = await redis('GET', 'calendar:manual');
-    if (raw) events = JSON.parse(raw).filter(e => !Number.isNaN(Date.parse(e.start)) && Date.parse(e.start) >= Date.now() && Date.parse(e.start) <= Date.now() + 86400000);
-  } catch (e) { console.error('Calendar data:', e.message); }
-  try {
-    const raw = await redis('GET', 'google:token');
-    if (raw) {
-      let t = JSON.parse(raw);
-      if (t.expires_at < Date.now() + 60000) {
-        const rr = await fetch('https://oauth2.googleapis.com/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ refresh_token: t.refresh_token, client_id: env('GOOGLE_CLIENT_ID'), client_secret: env('GOOGLE_CLIENT_SECRET'), grant_type: 'refresh_token' }) });
-        const fresh = await rr.json();
-        if (rr.ok) { t = { ...t, access_token: fresh.access_token, expires_at: Date.now() + (fresh.expires_in || 3600) * 1000 }; await redis('SET', 'google:token', JSON.stringify(t)); }
-      }
-      if (t.access_token) {
-        const u = new URL('https://www.googleapis.com/calendar/v3/calendars/primary/events');
-        u.searchParams.set('timeMin', new Date().toISOString()); u.searchParams.set('timeMax', new Date(Date.now() + 86400000).toISOString()); u.searchParams.set('singleEvents', 'true'); u.searchParams.set('orderBy', 'startTime');
-        const r = await fetch(u, { headers: { Authorization: `Bearer ${t.access_token}` } }); const d = await r.json();
-        if (r.ok) events.push(...(d.items || []).map(e => ({ title: e.summary || '(No title)', start: e.start?.dateTime || `${e.start?.date}T09:00:00`, location: e.location || '', source: 'Google Calendar' })));
-      }
-    }
-  } catch (e) { console.error('Google Calendar fetch:', e.message); }
-  if (!messages.length && !events.length) return 'Your daily briefing is ready. There are no new WhatsApp messages or upcoming calendar events.';
-  const model = new GoogleGenerativeAI(env('GEMINI_API_KEY')).getGenerativeModel({ model: 'gemini-3.8-flash' });
-  const prompt = `Create a concise, useful daily briefing from this JSON. Group calendar items by time and WhatsApp messages by useful topics. Highlight actions and deadlines. Do not invent information. Keep it under 1200 characters and readable in Telegram.\n\n${JSON.stringify({ calendar_events: events, whatsapp_messages: messages.slice(0, 60).map(m => ({ text: m.text, received: m.timestamp })) })}`;
-  const result = await model.generateContent(prompt);
-  return result.response.text();
-}
 export default async function handler(req, res) {
-  if (!['POST', 'GET'].includes(req.method)) return json(res, 405, { error: 'Method not allowed' });
-  const scheduled = cronRequest(req);
-  if (!scheduled && !protectedRequest(req)) return json(res, 401, { error: 'Provide a valid Bearer API key.' });
+  if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed.' });
+  if (!protectedRequest(req)) return json(res, 401, { error: 'Enter a valid workspace API key.' });
   try {
-    const digest = await buildDigest();
-    const subs = await redis('SMEMBERS', 'telegram:subscribers');
-    const requested = req.method === 'POST' ? (await body(req)).chat_ids : null;
-    const recipients = Array.isArray(requested) ? requested.map(String) : (subs || []);
-    const results = await Promise.allSettled(recipients.map(id => sendTelegram(id, digest)));
-    const sent = results.filter(r => r.status === 'fulfilled').length;
-    json(res, 200, { digest, recipients: recipients.length, sent, failed: recipients.length - sent });
+    if (!process.env.GEMINI_API_KEY) return json(res, 503, { error: 'Add GEMINI_API_KEY in Vercel environment variables.' });
+    const [notesRaw, remindersRaw] = await Promise.all([redis('GET', 'workspace:notes'), redis('GET', 'workspace:reminders')]);
+    const notes = notesRaw ? JSON.parse(notesRaw) : [];
+    const reminders = remindersRaw ? JSON.parse(remindersRaw).filter(r => !r.completed && !r.sent_at) : [];
+    let events = [];
+    try { events = await googleEvents() || []; } catch (e) { console.error('Calendar summary source:', e.message); }
+    const model = new GoogleGenerativeAI(process.env.GEMINI_API_KEY).getGenerativeModel({ model: 'gemini-3.8-flash' });
+    const prompt = [
+      'Write a concise personal daily summary using only these notes, reminders, and calendar events.',
+      'Group by Today, Upcoming, and Notes. Surface urgent deadlines and clear next actions.',
+      'Do not invent facts. Keep it under 1200 characters and suitable for Telegram.',
+      JSON.stringify({
+        notes: notes.map(n => ({ title: n.title, content: n.content })),
+        reminders: reminders.map(r => ({ title: r.title, details: r.details, due_at: r.due_at })),
+        calendar_events: events.map(e => ({ title: e.title, start: e.start, location: e.location }))
+      })
+    ].join('\n\n');
+    const result = await model.generateContent(prompt);
+    const summary = result.response.text();
+    await body(req);
+    json(res, 200, { summary });
   } catch (e) { json(res, 500, { error: e.message }); }
 }

@@ -47,8 +47,9 @@ export async function sendTelegram(chatId, text) {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true })
   });
-  if (!r.ok) throw new Error(`Telegram send failed (${r.status})`);
-  return r.json();
+  const data = await r.json();
+  if (!r.ok || !data.ok) throw new Error('Telegram delivery failed. Check the bot token and recipient chat.');
+  return data;
 }
 export function verifyHmac(raw, signature, secret) {
   if (!secret || !signature?.startsWith('sha256=')) return false;

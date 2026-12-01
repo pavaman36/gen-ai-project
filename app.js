@@ -1,87 +1,109 @@
-const $ = (id) => document.getElementById(id);
-const toast = (msg, bad = false) => { const el = $('toast'); el.textContent = msg; el.className = `toast show${bad ? ' bad' : ''}`; setTimeout(() => el.className = 'toast', 3600); };
-const modal = (title, copy) => { $('modal-title').textContent = title; $('modal-copy').textContent = copy; $('modal').classList.add('open'); };
-const apiKey = () => localStorage.getItem('dayline-api-key') || (() => { const k = prompt('Enter your API key:'); if (k) localStorage.setItem('dayline-api-key', k); return k; })();
-let calendarEvents = [];
-$('date-label').textContent = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' }).format(new Date());
+const $ = id => document.getElementById(id);
+let cachedNotes = [], cachedReminders = [], cachedEvents = [];
+const keyStore = 'dayline-api-key';
+function getKey() {
+  let key = localStorage.getItem(keyStore);
+  if (!key) {
+    key = prompt('Enter your workspace API key (API_KEY from Vercel).');
+    if (key) localStorage.setItem(keyStore, key.trim());
+  }
+  return key ? key.trim() : '';
+}
+function toast(message, bad=false) {
+  const node = $('toast'); node.textContent = message; node.className = 'toast show' + (bad ? ' bad' : '');
+  setTimeout(() => node.className = 'toast', 3800);
+}
+async function api(path, options={}) {
+  const key = getKey(); if (!key) throw new Error('Workspace key is required.');
+  const headers = { Authorization: `Bearer ${key}`, ...(options.body ? { 'Content-Type':'application/json' } : {}), ...(options.headers || {}) };
+  const r = await fetch(path, { ...options, headers });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    if (r.status === 401) { localStorage.removeItem(keyStore); }
+    throw new Error(data.error || `Request failed (${r.status}).`);
+  }
+  return data;
+}
+function when(value) { return new Date(value).toLocaleString([], { dateStyle:'medium', timeStyle:'short' }); }
+function element(tag, className, text) { const n=document.createElement(tag); if(className)n.className=className; if(text!==undefined)n.textContent=text; return n; }
 async function loadStats() {
   try {
-    const r = await fetch('/api/stats'), d = await r.json();
-    if (!r.ok) throw new Error(d.error || 'Could not load stats');
-    $('message-count').textContent = d.whatsapp_messages;
-    $('subscriber-count').textContent = d.telegram_subscribers;
-    $('event-count').textContent = d.calendar_events || 0;
-    $('calendar-link').textContent = d.google_calendar_connected ? 'Google connected ✓' : 'Connect Google ↗';
-    $('calendar-link').classList.toggle('connected', d.google_calendar_connected);
-    $('gcal-connect').textContent = d.google_calendar_connected ? 'Reconnect' : 'Connect';
-    $('wa-status').textContent = d.whatsapp_messages ? 'Receiving messages' : 'Waiting for messages';
-    $('connected-count').textContent = `${Number((d.calendar_events || 0) > 0) + Number(d.google_calendar_connected) + Number(d.whatsapp_messages > 0)} of 3`;
-  } catch { $('wa-status').textContent = 'Storage not configured'; }
+    const r=await fetch('/api/stats'), d=await r.json();
+    if(!r.ok) throw new Error(d.error);
+    $('notes-total').textContent=d.notes;
+    $('reminders-total').textContent=d.reminders;
+    $('telegram-total').textContent=d.telegram_subscribers;
+    $('telegram-link-status').textContent=d.telegram_linked?'Your chat is linked':'Telegram not linked';
+    $('telegram-link-status').classList.toggle('linked',d.telegram_linked);
+    $('google-connect').textContent=d.google_calendar_connected?'Reconnect Google':'Connect Google';
+    $('calendar-sync-label').textContent=d.google_calendar_connected?'Reminder will also be added to Calendar.':'Connect Calendar to sync reminders.';
+    $('connection-status').textContent=d.google_calendar_connected&&d.telegram_linked?'Calendar and Telegram connected':'Workspace ready';
+  } catch { $('connection-status').textContent='Storage needs setup'; }
 }
-loadStats();
-if (new URLSearchParams(location.search).has('calendar')) toast('Google Calendar connected.');
-$('generate').addEventListener('click', async () => {
-  const key = apiKey();
-  if (!key) return;
-  localStorage.setItem('dayline-api-key', key);
-  const btn = $('generate'); btn.disabled = true; btn.innerHTML = '◌ &nbsp;Building your briefing…';
+function renderNotes() {
+  const list=$('notes-list'); list.replaceChildren(); $('note-count-label').textContent=cachedNotes.length;
+  if(!cachedNotes.length){ list.append(element('div','empty','No notes yet. Add one above.')); return; }
+  for(const note of cachedNotes) {
+    const card=element('article','note-card'), top=element('div','note-card-top'), title=element('h3','',note.title);
+    const actions=element('div','row-actions'), edit=element('button','icon-action','Edit'), del=element('button','icon-action danger','Delete');
+    edit.onclick=async()=>{ const titleValue=prompt('Edit note title:',note.title); if(titleValue===null)return; const contentValue=prompt('Edit note text:',note.content||''); if(contentValue===null)return; try{await api(`/api/notes?id=${encodeURIComponent(note.id)}`,{method:'PATCH',body:JSON.stringify({title:titleValue,content:contentValue})}); await loadWorkspace();}catch(e){toast(e.message,true);} };
+    del.onclick=async()=>{if(!confirm('Delete this note?'))return; try{await api(`/api/notes?id=${encodeURIComponent(note.id)}`,{method:'DELETE'});await loadWorkspace();toast('Note deleted.');}catch(e){toast(e.message,true);}};
+    actions.append(edit,del); top.append(title,actions); card.append(top);
+    if(note.content) card.append(element('p','note-body',note.content));
+    card.append(element('small','timestamp',`Updated ${when(note.updated_at)}`)); list.append(card);
+  }
+}
+function renderReminders() {
+  const list=$('reminders-list'); list.replaceChildren();
+  const open=cachedReminders.filter(r=>!r.completed&&!r.sent_at), done=cachedReminders.filter(r=>r.completed||r.sent_at);
+  $('reminder-count-label').textContent=open.length;
+  if(!cachedReminders.length){list.append(element('div','empty','Nothing scheduled. Set a reminder above.'));return;}
+  for(const r of [...open,...done]) {
+    const row=element('article','reminder-item'+(r.completed||r.sent_at?' is-done':'')), check=element('button','check-button',r.completed||r.sent_at?'✓':'○');
+    check.setAttribute('aria-label',r.completed?'Mark incomplete':'Mark complete');
+    if(!r.sent_at) check.onclick=async()=>{try{await api(`/api/reminders?id=${encodeURIComponent(r.id)}`,{method:'PATCH',body:JSON.stringify({completed:!r.completed})});await loadWorkspace();}catch(e){toast(e.message,true);}};
+    const info=element('div','reminder-info'), title=element('b','',r.title), date=element('small','',when(r.due_at));
+    info.append(title,date);
+    if(r.details) info.append(element('span','reminder-details',r.details));
+    const badges=element('div','reminder-badges');
+    if(r.calendar_synced) badges.append(element('span','mini-badge','Calendar synced'));
+    if(r.sent_at) badges.append(element('span','mini-badge sent','Sent to you'));
+    const del=element('button','icon-action danger','Delete');
+    del.onclick=async()=>{if(!confirm('Delete this reminder?'))return;try{await api(`/api/reminders?id=${encodeURIComponent(r.id)}`,{method:'DELETE'});await loadWorkspace();toast('Reminder deleted.');}catch(e){toast(e.message,true);}};
+    row.append(check,info,badges,del); list.append(row);
+  }
+}
+function renderCalendar() {
+  const list=$('calendar-list'); list.replaceChildren();
+  if(!cachedEvents.length){list.append(element('div','empty','No upcoming events in the next 7 days.'));return;}
+  for(const e of cachedEvents) {
+    const row=element('div','calendar-item'), date=element('time','calendar-date',when(e.start)), info=element('div','calendar-info');
+    info.append(element('b','',e.title));
+    if(e.location) info.append(element('small','',e.location));
+    row.append(date,info);list.append(row);
+  }
+}
+async function loadWorkspace() {
   try {
-    const r = await fetch('/api/digest', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` }, body: '{}' }), d = await r.json();
-    if (!r.ok) throw new Error(d.error || 'Could not generate briefing');
-    $('briefing-content').className = 'briefing-result'; $('briefing-content').innerHTML = `<div class="result-spark">✦</div><p></p>`; $('briefing-content').querySelector('p').textContent = d.digest;
-    toast(`Briefing delivered to ${d.sent} of ${d.recipients} subscribers.`);
-    loadStats();
-  } catch (e) { toast(e.message, true); }
-  finally { btn.disabled = false; btn.innerHTML = '✦ &nbsp;Generate briefing <span>→</span>'; }
-});
-$('wa-connect').onclick = () => modal('Connect WhatsApp', 'Add a Meta WhatsApp Cloud API app. Set its webhook URL to https://YOUR_DOMAIN/api/whatsapp/webhook and subscribe to the messages field. Set WHATSAPP_VERIFY_TOKEN to the same verify token in your environment. Incoming text messages are kept for 7 days.');
-$('tg-connect').onclick = () => modal('Connect Telegram', 'Create a bot with @BotFather. Set TELEGRAM_BOT_TOKEN, then configure its webhook at https://YOUR_DOMAIN/api/telegram/webhook with the secret_token matching TELEGRAM_WEBHOOK_SECRET. Users subscribe by messaging /start and can opt out with /unsubscribe.');
-$('calendar-add').onclick = async () => {
-  $('calendar-tools').classList.toggle('open');
-  const key = apiKey(); if (!key) return;
-  try { const r = await fetch('/api/calendar/events', { headers: { Authorization: `Bearer ${key}` } }); const d = await r.json(); if (!r.ok) throw new Error(d.error); calendarEvents = d.events || []; renderEvents(); }
-  catch (e) { toast(e.message, true); }
-};
-function renderEvents() {
-  const list = $('event-list'); list.replaceChildren();
-  calendarEvents.sort((a,b) => Date.parse(a.start)-Date.parse(b.start)).forEach((event, index) => {
-    const row = document.createElement('div'); row.className = 'event-item';
-    const label = document.createElement('span'); label.textContent = `${new Date(event.start).toLocaleString()} · ${event.title}${event.location ? ` · ${event.location}` : ''}`;
-    const remove = document.createElement('button'); remove.className = 'remove-event'; remove.textContent = '×'; remove.title = 'Remove event'; remove.onclick = () => { calendarEvents.splice(index, 1); persistEvents(); };
-    row.append(label, remove); list.append(row);
-  });
-}
-async function persistEvents() {
-  const key = apiKey(); if (!key) return;
-  try { const r = await fetch('/api/calendar/events', { method:'POST', headers:{'Content-Type':'application/json', Authorization:`Bearer ${key}`}, body:JSON.stringify({events:calendarEvents}) }); const d = await r.json(); if (!r.ok) throw new Error(d.error); calendarEvents = d.events; renderEvents(); loadStats(); toast(`${d.saved} calendar events saved.`); }
-  catch(e) { toast(e.message, true); }
-}
-$('event-form').onsubmit = e => { e.preventDefault(); calendarEvents.push({ title:$('event-title').value.trim(), start:new Date($('event-time').value).toISOString(), location:$('event-location').value.trim() }); $('event-form').reset(); persistEvents(); };
-function parseIcsDate(value) {
-  if (/^\d{8}$/.test(value)) return new Date(`${value.slice(0,4)}-${value.slice(4,6)}-${value.slice(6,8)}T09:00:00`).toISOString();
-  const m = value.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?(Z)?$/); if (!m) return null;
-  const iso = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] || '00'}${m[7] ? 'Z' : ''}`;
-  const d = new Date(iso); return Number.isNaN(d.getTime()) ? null : d.toISOString();
-}
-$('ics-file').onchange = async e => {
-  const file = e.target.files[0]; if (!file) return;
-  try {
-    const text = await file.text(), lines = text.replace(/\r?\n[ \t]/g,'').split(/\r?\n/); let current = null, added = 0;
-    for (const line of lines) {
-      if (line === 'BEGIN:VEVENT') { current = {}; continue; }
-      if (line === 'END:VEVENT' && current) { if (current.title && current.start) { calendarEvents.push(current); added++; } current = null; continue; }
-      if (!current) continue;
-      const idx = line.indexOf(':'); if (idx < 0) continue;
-      const key = line.slice(0,idx).split(';')[0].toUpperCase(), value = line.slice(idx+1).replace(/\\n/gi,' ').replace(/\\,/g,',').replace(/\\;/g,';').replace(/\\\\/g,'\\');
-      if (key === 'SUMMARY') current.title = value;
-      if (key === 'LOCATION') current.location = value;
-      if (key === 'DTSTART') current.start = parseIcsDate(value);
+    const [n,r,s] = await Promise.all([api('/api/notes'),api('/api/reminders'),api('/api/telegram/subscribers')]);
+    cachedNotes=n.notes||[]; cachedReminders=r.reminders||[];
+    $('telegram-total').textContent=s.count;
+    if(!s.owner_linked) $('telegram-link-status').textContent='Telegram not linked';
+    try {
+      const g=await api('/api/google/events'); cachedEvents=g.events||[]; renderCalendar();
+    } catch(e) {
+      cachedEvents=[]; renderCalendar();
+      if(e.message.includes('not connected')) $('calendar-sync-label').textContent='Connect Google Calendar to sync reminders.';
+      else toast(e.message,true);
     }
-    if (!added) throw new Error('No calendar events found in that .ics file.');
-    await persistEvents(); toast(`${added} events imported.`);
-  } catch (err) { toast(err.message, true); }
-  e.target.value = '';
-};
-$('delivery-action').onclick = () => modal('Telegram delivery', 'Automatic daily delivery runs at 7:00 AM UTC (Vercel Cron). Add the Telegram bot to your group or share its username, then ask each person to send /start. The bot cannot message people who have not started it.');
-$('close-modal').onclick = () => $('modal').classList.remove('open');
-$('modal').onclick = e => { if (e.target === $('modal')) $('modal').classList.remove('open'); };
+    renderNotes();renderReminders();loadStats();
+  } catch(e) { toast(e.message,true); }
+}
+$('unlock').onclick=async()=>{if(!getKey())return;try{await loadWorkspace();$('unlock').textContent='Workspace unlocked';}catch(e){toast(e.message,true);}};
+$('note-form').onsubmit=async e=>{e.preventDefault();try{await api('/api/notes',{method:'POST',body:JSON.stringify({title:$('note-title').value,content:$('note-content').value})});$('note-form').reset();await loadWorkspace();toast('Note saved in Redis.');}catch(err){toast(err.message,true);}};
+$('reminder-form').onsubmit=async e=>{e.preventDefault();try{const due=new Date($('reminder-time').value);if(!Number.isFinite(due.getTime()))throw new Error('Choose a valid date and time.');await api('/api/reminders',{method:'POST',body:JSON.stringify({title:$('reminder-title').value,details:$('reminder-details').value,due_at:due.toISOString()})});$('reminder-form').reset();await loadWorkspace();toast('Reminder saved. It will go only to your linked Telegram chat.');}catch(err){toast(err.message,true);}};
+$('link-telegram').onclick=async()=>{try{const d=await api('/api/telegram/link',{method:'POST'});$('telegram-deeplink').href=d.link;$('telegram-deeplink').hidden=false;$('telegram-deeplink').textContent=`Open @${d.username} in Telegram to link this chat →`;toast('Link expires in 10 minutes. Open it in Telegram.');}catch(e){toast(e.message,true);}};
+$('digest-button').onclick=async()=>{try{$('digest-button').disabled=true;$('digest-button').textContent='Working…';const d=await api('/api/digest',{method:'POST',body:JSON.stringify({})});const box=$('summary-box');box.replaceChildren();box.hidden=false;box.append(element('p','summary-text',d.summary));toast('Private summary ready.');}catch(e){toast(e.message,true);}finally{$('digest-button').disabled=false;$('digest-button').textContent='Create AI summary';}};
+$('notes-total').textContent='—';$('reminders-total').textContent='—';$('telegram-total').textContent='—';
+loadStats();
+if(localStorage.getItem(keyStore)) loadWorkspace();
